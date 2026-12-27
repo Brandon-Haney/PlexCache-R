@@ -2231,7 +2231,7 @@ class MaintenanceService:
             return set()
 
         plex_paths: List[str] = []
-        if config.plex.plex_url and config.plex.plex_token:
+        if config.plex.enabled and config.plex.plex_url and config.plex.plex_token:
             try:
                 from plexapi.server import PlexServer
                 plex = PlexServer(config.plex.plex_url, config.plex.plex_token, timeout=30)
@@ -2241,11 +2241,10 @@ class MaintenanceService:
                 logging.warning(f"Could not check what Plex is playing, caching pinned files anyway: "
                                 f"{type(e).__name__}: {e}")
         if config.jellyfin.enabled:
-            from core.jellyfin_api import JellyfinManager
-            jellyfin = JellyfinManager(url=config.jellyfin.url, api_key=config.jellyfin.api_key,
-                                       path_mappings=config.jellyfin.path_mappings)
-            # Already Plex-form paths; logs its own warning on failure
-            plex_paths.extend(jellyfin.get_active_sessions().paths)
+            from core.jellyfin_api import jellyfin_manager_from_config
+            # Plex-form paths, or real ones for a library only Jellyfin has; logs
+            # its own warning on failure
+            plex_paths.extend(jellyfin_manager_from_config(config).get_active_sessions().paths)
 
         from web.services.pinned_service import PinnedService
         path_mappings = self._load_settings().get("path_mappings", []) or []

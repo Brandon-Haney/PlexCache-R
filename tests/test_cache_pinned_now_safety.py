@@ -323,9 +323,10 @@ class TestPlayingCachePaths:
         class FakeConfig:
             def __init__(self, path):
                 assert path == str(svc.settings_file)
-                self.plex = SimpleNamespace(plex_url="http://plex:32400", plex_token="t")
+                self.plex = SimpleNamespace(enabled=True, plex_url="http://plex:32400", plex_token="t")
                 self.jellyfin = SimpleNamespace(enabled=test.jellyfin_enabled, url="http://jf",
-                                                api_key="k", path_mappings={})
+                                                api_key="k", path_mappings={}, skip_users=[])
+                self.paths = SimpleNamespace(path_mappings=[])
 
             def load_config(self, persist_updates=True):
                 assert persist_updates is False
@@ -384,3 +385,68 @@ class TestPlayingCachePaths:
         monkeypatch.setattr("core.config.ConfigManager", broken)
         assert svc._playing_cache_paths() == set()
         assert "Could not load settings" in caplog.text
+
+
+class TestPlayingCachePathsPerServer:
+    """Real settings, with only the two servers' answers faked."""
+
+    @pytest.fixture
+    def svc(self, tmp_path, monkeypatch):
+        import json
+        from web.services.maintenance_service import MaintenanceService
+
+        self.settings = {
+            "number_episodes": 2, "valid_sections": [1], "days_to_monitor": 7, "users_toggle": False,
+            "watchlist_toggle": False, "watchlist_episodes": 1, "watched_move": True,
+            "max_concurrent_moves_array": 1, "max_concurrent_moves_cache": 1, "cache_dir": "/mnt/cache/",
+            "PLEX_URL": "http://plex:32400", "PLEX_TOKEN": "t", "plex_enabled": True,
+            "jellyfin_enabled": True, "jellyfin_url": "http://jf:8096", "jellyfin_api_key": "k",
+            "path_mappings": [
+                {"name": "Movies", "plex_path": "/data/movies", "jellyfin_path": "/jf/films",
+                 "real_path": "/mnt/user/media/Movies", "cache_path": "/mnt/cache/media/Movies",
+                 "cacheable": True, "enabled": True},
+                {"name": "Anime", "plex_path": "", "jellyfin_path": "/jf/anime",
+                 "real_path": "/mnt/user/media/Anime", "cache_path": "/mnt/cache/media/Anime",
+                 "cacheable": True, "enabled": True},
+            ],
+        }
+        settings_file = tmp_path / "plexcache_settings.json"
+        svc = MaintenanceService.__new__(MaintenanceService)
+        svc.settings_file = settings_file
+        svc._load_settings = lambda: self.settings
+        self.save = lambda: settings_file.write_text(json.dumps(self.settings), encoding="utf-8")
+        self.save()
+
+        self.playing = []
+        self.plex_asked = []
+        test = self
+
+        class FakePlex:
+            def __init__(self, url, token, timeout=None):
+                test.plex_asked.append(url)
+
+            def sessions(self):
+                return [_item("/data/movies/P/P.mkv")]
+
+        def fake_get(manager, path, **params):
+            assert path == "/Sessions"
+            return [{"NowPlayingItem": {"Id": p, "Name": p, "Path": p}} for p in test.playing]
+
+        monkeypatch.setattr("core.jellyfin_api.JellyfinManager._get", fake_get)
+        monkeypatch.setitem(sys.modules, "plexapi.server", SimpleNamespace(PlexServer=FakePlex))
+        return svc
+
+    def test_a_librarys_own_jellyfin_path_is_used(self, svc):
+        self.playing = ["/jf/films/D/D.mkv"]
+        assert "/mnt/cache/media/Movies/D/D.mkv" in svc._playing_cache_paths()
+
+    def test_a_library_only_jellyfin_has(self, svc):
+        self.playing = ["/jf/anime/E/E.mkv"]
+        assert "/mnt/cache/media/Anime/E/E.mkv" in svc._playing_cache_paths()
+
+    def test_plex_is_not_asked_when_switched_off(self, svc):
+        self.settings["plex_enabled"] = False
+        self.save()
+        self.playing = ["/jf/films/D/D.mkv"]
+        assert svc._playing_cache_paths() == {"/mnt/cache/media/Movies/D/D.mkv"}
+        assert self.plex_asked == []
